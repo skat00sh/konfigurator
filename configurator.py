@@ -3,10 +3,11 @@
 Configurator - A terminal UI tool for viewing and editing config files.
 """
 
+import json
 import re
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -21,6 +22,35 @@ from textual.widgets import (
     Static,
     TextArea,
 )
+
+
+def detect_language(file_path: Path) -> str:
+    """Detect programming language from file extension for syntax highlighting."""
+    extension_map = {
+        ".py": "python",
+        ".yaml": "yaml",
+        ".yml": "yaml",
+        ".json": "json",
+        ".toml": "toml",
+        ".ini": "ini",
+        ".cfg": "ini",
+        ".conf": "ini",
+        ".xml": "xml",
+        ".html": "html",
+        ".css": "css",
+        ".js": "javascript",
+        ".ts": "typescript",
+        ".sh": "bash",
+        ".bash": "bash",
+        ".zsh": "bash",
+        ".md": "markdown",
+        ".sql": "sql",
+        ".dockerfile": "dockerfile",
+        ".env": "bash",  # .env files are often shell-like
+    }
+
+    suffix = file_path.suffix.lower()
+    return extension_map.get(suffix, "text")
 
 
 class ConfigFileFinder:
@@ -145,6 +175,8 @@ class ConfiguratorApp(App):
         Binding("left", "focus_file_list", "Focus File List", priority=True),
         Binding("right", "focus_editor", "Focus Editor", priority=True),
         Binding("escape", "exit_edit_mode", "Exit Edit Mode", priority=True),
+        Binding("f", "fold_current", "Fold Dictionary", priority=True),
+        Binding("u", "unfold_current", "Unfold Dictionary", priority=True),
     ]
 
     def __init__(self, config_files: List[Path], *args, **kwargs):
@@ -153,6 +185,10 @@ class ConfiguratorApp(App):
         self.current_file: Optional[Path] = None
         self.original_content: str = ""
         self.editor_read_only: bool = True  # Track if editor is in read-only mode
+        self.folded_regions: Set[Tuple[int, int]] = (
+            set()
+        )  # Track (start_line, end_line) folded regions
+        self.current_language: str = "text"
 
     def compose(self) -> ComposeResult:
         """Create child widgets for the app."""
@@ -208,11 +244,16 @@ class ConfiguratorApp(App):
             content = file_path.read_text(encoding="utf-8")
             self.current_file = file_path
             self.original_content = content
+            self.folded_regions.clear()  # Reset folded regions when loading new file
+
+            # Detect language for syntax highlighting
+            language = detect_language(file_path)
+            self.current_language = language
 
             # Update file info with full path as title
             file_info = self.query_one("#file-info", Static)
             file_info.update(
-                f"📄 {file_path} | {len(content.splitlines())} lines | {len(content)} chars"
+                f"📄 {file_path} | {len(content.splitlines())} lines | {len(content)} chars | {language.upper()}"
             )
 
             # Update app title with file path
@@ -220,14 +261,19 @@ class ConfiguratorApp(App):
 
             # Update editor - always start in read-only mode when loading a new file
             editor = self.query_one("#editor", TextArea)
+
+            # Set language FIRST (before text) for syntax highlighting to work
+            editor.language = language
+            # Then set the content
             editor.text = content
+            # Finally set read-only mode
             editor.read_only = True
             self.editor_read_only = True
 
             # Update status
             status = self.query_one("#status-bar", Static)
             status.update(
-                "File loaded. [←→] Switch panes | [Enter] Edit | [ESC] Exit edit | [S] Save | [Q] Quit"
+                "File loaded. [←→] Switch | [Enter] Edit | [ESC] Exit edit | [F] Fold | [U] Unfold | [S] Save | [Q] Quit"
             )
 
         except Exception as e:
@@ -243,10 +289,23 @@ class ConfiguratorApp(App):
 
         try:
             editor = self.query_one("#editor", TextArea)
+
+            # Get content from editor (which may have user edits)
             content = editor.text
 
+            # If we have folded regions, we can't reliably save edited content
+            # because the folded content is hidden. Warn user to unfold first.
+            if self.folded_regions:
+                status = self.query_one("#status-bar", Static)
+                status.update("⚠️ Please unfold all regions ([U]) before saving edits")
+                return
+
+            # Save the content
             self.current_file.write_text(content, encoding="utf-8")
+            # Update original content to match what we saved
             self.original_content = content
+            # Reload to refresh display
+            self.load_file(self.current_file)
 
             status = self.query_one("#status-bar", Static)
             status.update(f"✅ Saved: {self.current_file.name}")
@@ -315,9 +374,281 @@ class ConfiguratorApp(App):
             # Keep focus on editor
             editor.focus()
 
+    def _find_dict_at_cursor(
+        self, lines: List[str], cursor_line: int
+    ) -> Optional[Tuple[int, int]]:
+        """Find dictionary/object boundaries at the cursor line for JSON, Python, or YAML."""
+        if cursor_line >= len(lines):
+            return None
+
+        current_line = lines[cursor_line]
+        language = self.current_language
+
+        # JSON: Find { ... } block
+        if language == "json":
+            if "{" in current_line:
+                start_line = cursor_line
+                brace_count = 0
+                in_string = False
+                escape_next = False
+
+                # Find the opening brace
+                for i, char in enumerate(current_line):
+                    if escape_next:
+                        escape_next = False
+                        continue
+                    if char == "\\":
+                        escape_next = True
+                        continue
+                    if char == '"' and not escape_next:
+                        in_string = not in_string
+                    if not in_string and char == "{":
+                        brace_count = 1
+                        break
+
+                if brace_count == 0:
+                    return None
+
+                # Find matching closing brace
+                for line_idx in range(start_line, len(lines)):
+                    line = lines[line_idx]
+                    for char in line:
+                        if escape_next:
+                            escape_next = False
+                            continue
+                        if char == "\\":
+                            escape_next = True
+                            continue
+                        if char == '"' and not escape_next:
+                            in_string = not in_string
+                        if not in_string:
+                            if char == "{":
+                                brace_count += 1
+                            elif char == "}":
+                                brace_count -= 1
+                                if brace_count == 0:
+                                    return (start_line, line_idx)
+                    escape_next = False
+
+                return None
+
+        # Python: Find { ... } or : followed by indented block
+        elif language == "python":
+            # Check for dictionary
+            if "{" in current_line or ":" in current_line:
+                # Simple approach: find { ... } similar to JSON
+                if "{" in current_line:
+                    start_line = cursor_line
+                    brace_count = 0
+                    in_string = False
+                    escape_next = False
+                    quote_char = None
+
+                    for i, char in enumerate(current_line):
+                        if escape_next:
+                            escape_next = False
+                            continue
+                        if char in ('"', "'") and not escape_next:
+                            if not in_string:
+                                in_string = True
+                                quote_char = char
+                            elif char == quote_char:
+                                in_string = False
+                                quote_char = None
+                        if char == "\\" and in_string:
+                            escape_next = True
+                            continue
+                        if not in_string and char == "{":
+                            brace_count = 1
+                            break
+
+                    if brace_count == 0:
+                        return None
+
+                    for line_idx in range(start_line, len(lines)):
+                        line = lines[line_idx]
+                        for char in line:
+                            if escape_next:
+                                escape_next = False
+                                continue
+                            if char in ('"', "'") and not escape_next:
+                                if not in_string:
+                                    in_string = True
+                                    quote_char = char
+                                elif char == quote_char:
+                                    in_string = False
+                                    quote_char = None
+                            if char == "\\" and in_string:
+                                escape_next = True
+                                continue
+                            if not in_string:
+                                if char == "{":
+                                    brace_count += 1
+                                elif char == "}":
+                                    brace_count -= 1
+                                    if brace_count == 0:
+                                        return (start_line, line_idx)
+                        escape_next = False
+
+                    return None
+
+        # YAML: Find indented block (dictionary)
+        elif language == "yaml":
+            # Find the indentation level of current line
+            current_indent = len(current_line) - len(current_line.lstrip())
+            if ":" in current_line and current_indent >= 0:
+                start_line = cursor_line
+                # Find all lines that are part of this dictionary (more indented)
+                end_line = start_line
+                for line_idx in range(start_line + 1, len(lines)):
+                    line = lines[line_idx]
+                    if not line.strip():  # Skip empty lines
+                        continue
+                    line_indent = len(line) - len(line.lstrip())
+                    if line_indent <= current_indent:
+                        break
+                    end_line = line_idx
+
+                if end_line > start_line:
+                    return (start_line, end_line)
+
+        return None
+
+    def _apply_folding(self, lines: List[str]) -> List[str]:
+        """Apply folding to lines based on folded_regions."""
+        if not self.folded_regions:
+            return lines
+
+        result = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            # Check if this line starts a folded region
+            folded = False
+            for start, end in self.folded_regions:
+                if i == start:
+                    # Add the first line
+                    result.append(line.rstrip())
+                    # Add folding indicator
+                    indent = len(line) - len(line.lstrip())
+                    result.append(" " * indent + "...")
+                    # Skip to end
+                    i = end
+                    folded = True
+                    break
+
+            if not folded:
+                result.append(line)
+                i += 1
+
+        return result
+
+    def _update_display(self) -> None:
+        """Update the editor display with current folding state."""
+        editor = self.query_one("#editor", TextArea)
+        original_lines = self.original_content.splitlines()
+        folded_lines = self._apply_folding(original_lines)
+        editor.text = "\n".join(folded_lines)
+
+    def _map_display_line_to_original(self, display_line: int) -> int:
+        """Map a display line number to the original line number accounting for folding."""
+        original_lines = self.original_content.splitlines()
+        display_lines = self._apply_folding(original_lines)
+
+        if display_line >= len(display_lines):
+            return len(original_lines) - 1
+
+        # Count how many original lines we've seen
+        orig_idx = 0
+        disp_idx = 0
+
+        while disp_idx < display_line and orig_idx < len(original_lines):
+            # Check if this line is folded
+            is_fold_start = False
+            for start, end in self.folded_regions:
+                if orig_idx == start:
+                    is_fold_start = True
+                    # Skip to end
+                    orig_idx = end + 1
+                    disp_idx += 2  # Original line + "..."
+                    break
+
+            if not is_fold_start:
+                orig_idx += 1
+                disp_idx += 1
+
+        return min(orig_idx, len(original_lines) - 1)
+
+    def action_fold_current(self) -> None:
+        """Fold the dictionary at the current cursor position."""
+        editor = self.query_one("#editor", TextArea)
+        if not editor.has_focus:
+            status = self.query_one("#status-bar", Static)
+            status.update("⚠️ Focus the editor first (press →)")
+            return
+
+        # Get cursor position in display
+        cursor = editor.cursor_location
+        display_line = cursor[0]
+
+        # Map to original line number
+        original_line = self._map_display_line_to_original(display_line)
+
+        # Get original content lines
+        lines = self.original_content.splitlines()
+
+        # Find dictionary at cursor
+        region = self._find_dict_at_cursor(lines, original_line)
+
+        if region:
+            start, end = region
+            if (start, end) not in self.folded_regions and end > start:
+                self.folded_regions.add((start, end))
+                self._update_display()
+                status = self.query_one("#status-bar", Static)
+                status.update(f"✅ Folded lines {start+1}-{end+1} | [U] to unfold")
+            else:
+                status = self.query_one("#status-bar", Static)
+                status.update("⚠️ Already folded")
+        else:
+            status = self.query_one("#status-bar", Static)
+            status.update("❌ No dictionary found at cursor position")
+
+    def action_unfold_current(self) -> None:
+        """Unfold the dictionary at the current cursor position."""
+        editor = self.query_one("#editor", TextArea)
+        if not editor.has_focus:
+            status = self.query_one("#status-bar", Static)
+            status.update("⚠️ Focus the editor first (press →)")
+            return
+
+        # Get cursor position in display
+        cursor = editor.cursor_location
+        display_line = cursor[0]
+
+        # Map to original line number
+        original_line = self._map_display_line_to_original(display_line)
+
+        # Find which folded region contains the cursor
+        unfolded = False
+        for region in list(self.folded_regions):
+            start, end = region
+            if start <= original_line <= end:
+                self.folded_regions.remove(region)
+                self._update_display()
+                status = self.query_one("#status-bar", Static)
+                status.update(f"✅ Unfolded lines {start+1}-{end+1} | [F] to fold")
+                unfolded = True
+                break
+
+        if not unfolded:
+            status = self.query_one("#status-bar", Static)
+            status.update("❌ No folded region found at cursor position")
+
     def action_quit(self) -> None:
         """Quit the application."""
         editor = self.query_one("#editor", TextArea)
+        # Check original content, not folded content
         if editor.text != self.original_content:
             # Could add a confirmation dialog here
             pass

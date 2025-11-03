@@ -1,3 +1,4 @@
 textual>=0.46.0
 rich>=13.0.0
+pygments>=2.0.0
 
